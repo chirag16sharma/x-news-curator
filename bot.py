@@ -156,9 +156,13 @@ def get_fresh_article(seen_urls):
     return None
 
 
-GEMINI_MODEL = "gemini-3.6-flash"
+# Gemini intermittently 503s a given model under high demand (a known,
+# widely-reported issue, even on paid tiers) independent of anything this
+# bot does. Retry each model a few times, then fall back to a different
+# model entirely rather than failing the whole run.
+GEMINI_MODELS = ["gemini-3.6-flash", "gemini-3.8-flash"]
 GEMINI_MAX_RETRIES = 3
-GEMINI_RETRY_BACKOFF_SECONDS = 20  # doubled each retry
+GEMINI_RETRY_BACKOFF_SECONDS = 20  # doubled each retry, per model
 
 
 def _strip_ai_tells(text):
@@ -179,27 +183,30 @@ def generate_take(article):
     )
 
     last_err = None
-    for attempt in range(1, GEMINI_MAX_RETRIES + 1):
-        try:
-            response = client.models.generate_content(
-                model=GEMINI_MODEL,
-                contents=user_prompt,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.8,
-                ),
-            )
-            text = (response.text or "").strip().strip('"')
-            if not text:
-                raise RuntimeError("Gemini returned empty text")
-            return _strip_ai_tells(text)
-        except ServerError as e:
-            # 503/UNAVAILABLE = model overloaded, usually transient. Retry with backoff.
-            last_err = e
-            if attempt < GEMINI_MAX_RETRIES:
-                wait = GEMINI_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
-                print(f"Gemini server error (attempt {attempt}/{GEMINI_MAX_RETRIES}): {e}. Retrying in {wait}s.")
-                time.sleep(wait)
+    for model in GEMINI_MODELS:
+        for attempt in range(1, GEMINI_MAX_RETRIES + 1):
+            try:
+                response = client.models.generate_content(
+                    model=model,
+                    contents=user_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        temperature=0.8,
+                    ),
+                )
+                text = (response.text or "").strip().strip('"')
+                if not text:
+                    raise RuntimeError("Gemini returned empty text")
+                return _strip_ai_tells(text)
+            except ServerError as e:
+                # 503/UNAVAILABLE = model overloaded, usually transient. Retry with backoff.
+                last_err = e
+                if attempt < GEMINI_MAX_RETRIES:
+                    wait = GEMINI_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1))
+                    print(f"Gemini server error on {model} (attempt {attempt}/{GEMINI_MAX_RETRIES}): {e}. Retrying in {wait}s.")
+                    time.sleep(wait)
+                else:
+                    print(f"{model} still unavailable after {GEMINI_MAX_RETRIES} attempts.")
 
     raise last_err
 
